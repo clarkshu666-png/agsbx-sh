@@ -1,11 +1,13 @@
 #!/bin/bash
 # ==============================================================================
-# agsbx-sh: Unified All-Protocol Proxy Management Script
-# Combines:
+# agsbx-sh: Unified All-Protocol Proxy Management Script (Personal / Self-use)
+# License: GNU General Public License v3.0 (GPL-3.0)
+# Derived from:
 #   - yonggekkk/argosbx (Xray + Sing-box + Cloudflared 3-core engine, 15 protocols,
 #     non-interactive env vars, 15 WARP modes, root/non-root/container support)
 #   - yonggekkk/sing-box-yg (Interactive 5-in-1 management menu, VMess-TLS toggle,
 #     Hy2 port hopping, domain WARP routing, local HTTP sub, TG push, Acme, BBR)
+# Modified to unify state via config.env and fetch kernels from official releases.
 # ==============================================================================
 
 export LANG=en_US.UTF-8
@@ -342,25 +344,48 @@ install_deps() {
     echo "正在检查并安装必要依赖，请稍等..."
     if has_cmd apk; then
         apk update >/dev/null 2>&1
-        apk add --no-cache bash curl wget openssl ca-certificates tar busybox-extras gcompat libc6-compat iptables ip6tables jq >/dev/null 2>&1
+        apk add --no-cache bash curl wget openssl ca-certificates tar unzip busybox-extras gcompat libc6-compat iptables ip6tables jq >/dev/null 2>&1
     elif has_cmd apt-get; then
         apt-get update >/dev/null 2>&1
         printf 'iptables-persistent iptables-persistent/autosave_v4 boolean true\niptables-persistent iptables-persistent/autosave_v6 boolean true\n' | debconf-set-selections 2>/dev/null || true
-        apt-get install -y curl wget openssl ca-certificates tar busybox coreutils util-linux iptables iptables-persistent cron jq >/dev/null 2>&1
+        apt-get install -y curl wget openssl ca-certificates tar unzip busybox coreutils util-linux iptables iptables-persistent cron jq >/dev/null 2>&1
     elif has_cmd dnf; then
-        dnf install -y curl wget openssl ca-certificates tar iptables jq cronie >/dev/null 2>&1
+        dnf install -y curl wget openssl ca-certificates tar unzip iptables jq cronie >/dev/null 2>&1
     elif has_cmd yum; then
-        yum install -y curl wget openssl ca-certificates tar iptables jq cronie >/dev/null 2>&1
+        yum install -y curl wget openssl ca-certificates tar unzip iptables jq cronie >/dev/null 2>&1
     fi
     mkdir -p "$WORK_DIR"
     touch "$WORK_DIR/.deps_ok"
 }
 
 up_xray() {
-    local url="https://github.com/yonggekkk/argosbx/releases/download/argosbx/xray-$CPU"
+    local asset="Xray-linux-64.zip"
+    [ "$CPU" = "arm64" ] && asset="Xray-linux-arm64-v8a.zip"
+    local url="https://github.com/XTLS/Xray-core/releases/latest/download/$asset"
+    local tmp_dir="$WORK_DIR/.tmp_xray"
     local out="$WORK_DIR/xray"
-    blue "下载/更新 Xray 内核 ($CPU)..."
-    http_download "$url" "$out" || { red "Xray 内核下载失败"; return 1; }
+    rm -rf "$tmp_dir"
+    mkdir -p "$tmp_dir"
+    blue "从 XTLS/Xray-core 官方仓库下载/更新 Xray 内核 ($CPU)..."
+    http_download "$url" "$tmp_dir/xray.zip" || { rm -rf "$tmp_dir"; red "Xray 内核下载失败"; return 1; }
+    if has_cmd unzip; then
+        unzip -oq "$tmp_dir/xray.zip" xray -d "$tmp_dir" >/dev/null 2>&1
+    elif has_cmd busybox; then
+        busybox unzip -oq "$tmp_dir/xray.zip" xray -d "$tmp_dir" >/dev/null 2>&1
+    elif has_cmd python3; then
+        python3 -c "import zipfile,sys; z=zipfile.ZipFile(sys.argv[1]); z.extract('xray', sys.argv[2])" "$tmp_dir/xray.zip" "$tmp_dir" 2>/dev/null
+    else
+        rm -rf "$tmp_dir"
+        red "缺少 unzip 或 python3，无法解压 xray.zip"
+        return 1
+    fi
+    if [ ! -s "$tmp_dir/xray" ]; then
+        rm -rf "$tmp_dir"
+        red "Xray 解压失败"
+        return 1
+    fi
+    mv -f "$tmp_dir/xray" "$out"
+    rm -rf "$tmp_dir"
     chmod +x "$out"
     local ver
     ver="$("$out" version 2>/dev/null | awk '/^Xray/{print $2}')"
@@ -368,10 +393,33 @@ up_xray() {
 }
 
 up_singbox() {
-    local url="https://github.com/yonggekkk/argosbx/releases/download/argosbx/sing-box-$CPU"
+    local sb_ver=""
+    if has_cmd curl; then
+        sb_ver="$(curl -sI --connect-timeout 5 -m 10 https://github.com/SagerNet/sing-box/releases/latest 2>/dev/null | grep -i '^location:' | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n1)"
+    elif has_cmd wget; then
+        sb_ver="$(timeout 10 wget --spider -S https://github.com/SagerNet/sing-box/releases/latest 2>&1 | grep -i 'Location:' | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n1)"
+    fi
+    [ -z "$sb_ver" ] && sb_ver="$(http_get "https://api.github.com/repos/SagerNet/sing-box/releases/latest" 5 | grep -oE '"tag_name"[[:space:]]*:[[:space:]]*"v[^"]+"' | head -n1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+')"
+    if [ -z "$sb_ver" ]; then
+        red "获取 Sing-box 最新版本号失败"
+        return 1
+    fi
+    local pkg="sing-box-${sb_ver}-linux-${CPU}"
+    local url="https://github.com/SagerNet/sing-box/releases/download/v${sb_ver}/${pkg}.tar.gz"
+    local tmp_dir="$WORK_DIR/.tmp_sb"
     local out="$WORK_DIR/sing-box"
-    blue "下载/更新 Sing-box 内核 ($CPU)..."
-    http_download "$url" "$out" || { red "Sing-box 内核下载失败"; return 1; }
+    rm -rf "$tmp_dir"
+    mkdir -p "$tmp_dir"
+    blue "从 SagerNet/sing-box 官方仓库下载/更新 Sing-box 内核 v${sb_ver} ($CPU)..."
+    http_download "$url" "$tmp_dir/sb.tar.gz" || { rm -rf "$tmp_dir"; red "Sing-box 内核下载失败"; return 1; }
+    tar -xzf "$tmp_dir/sb.tar.gz" -C "$tmp_dir" >/dev/null 2>&1 || { rm -rf "$tmp_dir"; red "Sing-box 解压失败"; return 1; }
+    if [ ! -s "$tmp_dir/$pkg/sing-box" ]; then
+        rm -rf "$tmp_dir"
+        red "Sing-box 二进制文件未找到"
+        return 1
+    fi
+    mv -f "$tmp_dir/$pkg/sing-box" "$out"
+    rm -rf "$tmp_dir"
     chmod +x "$out"
     local ver
     ver="$("$out" version 2>/dev/null | awk '/version/{print $NF}')"
